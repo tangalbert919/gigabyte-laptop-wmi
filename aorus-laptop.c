@@ -7,6 +7,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <acpi/battery.h>
 #include <linux/acpi.h>
 #include <linux/dmi.h>
 #include <linux/hwmon.h>
@@ -15,6 +16,9 @@
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/power_supply.h>
+#include <linux/version.h>
 #include <linux/wmi.h>
 #include <linux/string.h>
 
@@ -83,6 +87,8 @@ struct gigabyte_laptop_wmi {
 	int fan_custom_speed;
 	int charge_mode;
 	int charge_limit;
+	bool has_charge_readback;
+	bool charge_state_unknown;
 	int gpu_boost;
 	int fan_curve_index;
 
@@ -156,15 +162,14 @@ static int gigabyte_laptop_get_devstate(u32 method_id, void *result) {
 	return gigabyte_laptop_get_devstate2(method_id, 0, result);
 }
 
-/* WMBD method (sets value in EC) */
-static int gigabyte_laptop_set_devstate(u32 method_id, u32 arg2, int *result)
+static int gigabyte_laptop_eval_integer(const char *guid, u32 method_id, u32 arg2, u64 *result)
 {
 	union acpi_object *obj;
 	acpi_status status;
 	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
 	struct acpi_buffer input = { sizeof(arg2), &arg2 };
 
-	status = wmi_evaluate_method(WMI_METHOD_WMBD, 0, method_id, &input, &buffer);
+	status = wmi_evaluate_method(guid, 0, method_id, &input, &buffer);
 	if (ACPI_FAILURE(status))
 		return -1;
 
@@ -177,6 +182,18 @@ static int gigabyte_laptop_set_devstate(u32 method_id, u32 arg2, int *result)
 	}
 	kfree(obj);
 	return 0;
+}
+
+/* WMBD method (sets value in EC) */
+static int gigabyte_laptop_set_devstate(u32 method_id, u32 arg2, int *result)
+{
+	u64 output;
+	int ret;
+
+	ret = gigabyte_laptop_eval_integer(WMI_METHOD_WMBD, method_id, arg2, &output);
+	if (!ret)
+		*result = output;
+	return ret;
 }
 
 /* hwmon **************************************************/
@@ -548,6 +565,90 @@ static ssize_t fan_pwm_show(struct device *dev, struct device_attribute *attr, c
 	return sysfs_emit(buf, "%d\n", output);
 }
 
+#define MIN_CHARGE_LIMIT 60
+
+/* Serialize both interfaces, including the two writes that activate a limit. */
+static DEFINE_MUTEX(charge_lock);
+static struct power_supply *charge_battery;
+
+/* During probe or with charge_lock held. Never publish a partial snapshot. */
+static int read_xe4_charge_state(struct gigabyte_laptop_wmi *laptop, bool probing)
+{
+	u64 mode, limit;
+	bool valid;
+
+	laptop->charge_state_unknown = true;
+	if (gigabyte_laptop_eval_integer(WMI_METHOD_WMBC, CHARGING_MODE, 0, &mode) ||
+	    gigabyte_laptop_eval_integer(WMI_METHOD_WMBC, CHARGING_LIMIT, 0, &limit))
+		return -EIO;
+
+	if (mode > INT_MAX || limit > INT_MAX)
+		return -EIO;
+
+	valid = (mode == 0 || mode == BIT(2)) && limit >= MIN_CHARGE_LIMIT && limit <= 100;
+	if (probing)
+		laptop->has_charge_readback = valid;
+	else if (!valid)
+		return -EIO;
+
+	laptop->charge_mode = mode >> 2;
+	laptop->charge_limit = limit;
+	laptop->charge_state_unknown = false;
+	return 0;
+}
+
+static int probe_charge_controls(struct gigabyte_laptop_wmi *laptop)
+{
+	int mode, ret;
+
+	if (dmi_match(DMI_PRODUCT_NAME, "AERO 16 XE4"))
+		return read_xe4_charge_state(laptop, true);
+
+	ret = gigabyte_laptop_get_devstate(CHARGING_MODE, &mode);
+	if (ret)
+		return ret;
+	laptop->charge_mode = mode >> 2;
+	return gigabyte_laptop_get_devstate(CHARGING_LIMIT, &laptop->charge_limit);
+}
+
+static int ensure_charge_state(struct gigabyte_laptop_wmi *laptop)
+{
+	return laptop->charge_state_unknown ? read_xe4_charge_state(laptop, false) : 0;
+}
+
+/* Call with charge_lock held. The EC stores Custom mode in bit 2. */
+static int write_charge_control(struct gigabyte_laptop_wmi *laptop, u32 method, int value)
+{
+	u64 output;
+	int *cached, raw = value;
+	int ret;
+
+	if (ensure_charge_state(laptop))
+		return -EIO;
+
+	if (method == CHARGING_MODE) {
+		cached = &laptop->charge_mode;
+		raw = value << 2;
+	} else {
+		cached = &laptop->charge_limit;
+	}
+
+	ret = gigabyte_laptop_eval_integer(WMI_METHOD_WMBD, method, raw, &output);
+	if (laptop->has_charge_readback && (ret || output != raw)) {
+		/* WMBD can fail after the EC has already applied the change. */
+		read_xe4_charge_state(laptop, false);
+		ret = -EIO;
+	} else {
+		if (ret || *cached == value)
+			return ret;
+		*cached = value;
+	}
+
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY) && charge_battery)
+		power_supply_changed(charge_battery);
+	return ret;
+}
+
 /*
  * Charge mode.
  * 0 = default mode
@@ -556,15 +657,19 @@ static ssize_t fan_pwm_show(struct device *dev, struct device_attribute *attr, c
 static ssize_t charge_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct gigabyte_laptop_wmi *gigabyte = dev_get_drvdata(dev);
+	int mode, ret;
 
-	return sysfs_emit(buf, "%d\n", gigabyte->charge_mode);
+	mutex_lock(&charge_lock);
+	ret = ensure_charge_state(gigabyte);
+	mode = gigabyte->charge_mode;
+	mutex_unlock(&charge_lock);
+	return ret ? ret : sysfs_emit(buf, "%d\n", mode);
 }
 
 static ssize_t charge_mode_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
-	int ret, output;
+	int ret;
 	unsigned int mode;
-	struct gigabyte_laptop_wmi *gigabyte;
 
 	ret = kstrtouint(buf, 0, &mode);
 	if (ret)
@@ -575,14 +680,10 @@ static ssize_t charge_mode_store(struct device *dev, struct device_attribute *at
 		return -EINVAL;
 	}
 
-	// Only bit 2 affects the charging mode, so shift 2 bits to the left.
-	ret = gigabyte_laptop_set_devstate(CHARGING_MODE, mode << 2, &output);
-	if (ret)
-		return ret;
-
-	gigabyte = dev_get_drvdata(dev);
-	gigabyte->charge_mode = mode;
-	return count;
+	mutex_lock(&charge_lock);
+	ret = write_charge_control(dev_get_drvdata(dev), CHARGING_MODE, mode);
+	mutex_unlock(&charge_lock);
+	return ret ? ret : count;
 }
 
 /*
@@ -592,33 +693,182 @@ static ssize_t charge_mode_store(struct device *dev, struct device_attribute *at
 static ssize_t charge_limit_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct gigabyte_laptop_wmi *gigabyte = dev_get_drvdata(dev);
+	int limit, ret;
 
-	return sysfs_emit(buf, "%d\n", gigabyte->charge_limit);
+	mutex_lock(&charge_lock);
+	ret = ensure_charge_state(gigabyte);
+	limit = gigabyte->charge_limit;
+	mutex_unlock(&charge_lock);
+	return ret ? ret : sysfs_emit(buf, "%d\n", limit);
 }
 
 static ssize_t charge_limit_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
-	int ret, output;
+	int ret;
 	unsigned int limit;
-	struct gigabyte_laptop_wmi *gigabyte;
 
 	ret = kstrtouint(buf, 0, &limit);
 	if (ret)
 		return ret;
 
-	if (limit > 100 || limit < 60) {
+	if (limit > 100 || limit < MIN_CHARGE_LIMIT) {
 		pr_err("Invalid charge limit\n");
 		return -EINVAL;
 	}
 
-	ret = gigabyte_laptop_set_devstate(CHARGING_LIMIT, limit, &output);
-	if (ret)
+	mutex_lock(&charge_lock);
+	ret = write_charge_control(dev_get_drvdata(dev), CHARGING_LIMIT, limit);
+	mutex_unlock(&charge_lock);
+	return ret ? ret : count;
+}
+
+/* Linux 6.16 added charge_types to struct power_supply_ext. */
+#if IS_REACHABLE(CONFIG_ACPI_BATTERY) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+static int set_charge_end(struct gigabyte_laptop_wmi *laptop, int end)
+{
+	int previous, ret;
+
+	if (end < 0 || end > 100)
+		return -EINVAL;
+	if (ensure_charge_state(laptop))
+		return -EIO;
+
+	/* A subsequent Custom write must keep the requested limit, even at 100%. */
+	previous = laptop->charge_limit;
+	end = max(end, MIN_CHARGE_LIMIT);
+	ret = write_charge_control(laptop, CHARGING_LIMIT, end);
+	if (ret || laptop->charge_mode)
 		return ret;
 
-	gigabyte = dev_get_drvdata(dev);
-	gigabyte->charge_limit = limit;
-	return count;
+	ret = write_charge_control(laptop, CHARGING_MODE, true);
+	/* Restore the saved percentage only if we know Custom is still off. */
+	if (ret && !laptop->charge_state_unknown && !laptop->charge_mode &&
+	    laptop->charge_limit != previous &&
+	    write_charge_control(laptop, CHARGING_LIMIT, previous))
+		dev_warn(&laptop->pdev->dev, "Could not restore stored charge limit\n");
+	return ret;
 }
+
+static int charge_get_property(struct power_supply *psy, const struct power_supply_ext *ext,
+			       void *data, enum power_supply_property prop,
+			       union power_supply_propval *val)
+{
+	struct gigabyte_laptop_wmi *laptop = data;
+
+	guard(mutex)(&charge_lock);
+	if (ensure_charge_state(laptop))
+		return -EIO;
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CHARGE_TYPES:
+		val->intval = laptop->charge_mode ? POWER_SUPPLY_CHARGE_TYPE_CUSTOM :
+					      POWER_SUPPLY_CHARGE_TYPE_STANDARD;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = laptop->charge_mode ? laptop->charge_limit : 100;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int charge_set_property(struct power_supply *psy, const struct power_supply_ext *ext,
+			       void *data, enum power_supply_property prop,
+			       const union power_supply_propval *val)
+{
+	struct gigabyte_laptop_wmi *laptop = data;
+
+	guard(mutex)(&charge_lock);
+	if (psy != charge_battery)
+		return -ENODEV;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CHARGE_TYPES:
+		if (val->intval == POWER_SUPPLY_CHARGE_TYPE_STANDARD)
+			return write_charge_control(laptop, CHARGING_MODE, false);
+		if (val->intval == POWER_SUPPLY_CHARGE_TYPE_CUSTOM)
+			return write_charge_control(laptop, CHARGING_MODE, true);
+		return -EINVAL;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return set_charge_end(laptop, val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int charge_property_is_writeable(struct power_supply *psy,
+					const struct power_supply_ext *ext, void *data,
+					enum power_supply_property prop)
+{
+	return prop == POWER_SUPPLY_PROP_CHARGE_TYPES ||
+	       prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+}
+
+static const enum power_supply_property charge_properties[] = {
+	POWER_SUPPLY_PROP_CHARGE_TYPES,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+};
+
+static const struct power_supply_ext charge_ext = {
+	.name = GIGABYTE_LAPTOP_FILE,
+	.charge_types = BIT(POWER_SUPPLY_CHARGE_TYPE_STANDARD) |
+			BIT(POWER_SUPPLY_CHARGE_TYPE_CUSTOM),
+	.properties = charge_properties,
+	.num_properties = ARRAY_SIZE(charge_properties),
+	.get_property = charge_get_property,
+	.set_property = charge_set_property,
+	.property_is_writeable = charge_property_is_writeable,
+};
+
+static int charge_battery_add(struct power_supply *psy, struct acpi_battery_hook *hook)
+{
+	struct device *dev = &platform_device->dev;
+	struct gigabyte_laptop_wmi *laptop = dev_get_drvdata(dev);
+	int ret;
+
+	scoped_guard(mutex, &charge_lock) {
+		/* WMI has no pack selector. ACPI unwinds on a second battery. */
+		if (!laptop || charge_battery)
+			return -ENODEV;
+		ret = read_xe4_charge_state(laptop, false);
+		if (ret)
+			return ret;
+	}
+
+	ret = power_supply_register_extension(psy, &charge_ext, dev, laptop);
+	if (ret)
+		return ret;
+	guard(mutex)(&charge_lock);
+	charge_battery = psy;
+	return 0;
+}
+
+static int charge_battery_remove(struct power_supply *psy, struct acpi_battery_hook *hook)
+{
+	scoped_guard(mutex, &charge_lock) {
+		if (charge_battery != psy)
+			return 0;
+		charge_battery = NULL;
+	}
+	power_supply_unregister_extension(psy, &charge_ext);
+	return 0;
+}
+
+static struct acpi_battery_hook charge_hook = {
+	.name = "AORUS laptop charging",
+	.add_battery = charge_battery_add,
+	.remove_battery = charge_battery_remove,
+};
+
+static void register_charge_battery(struct gigabyte_laptop_wmi *laptop)
+{
+	struct device *dev = &laptop->pdev->dev;
+
+	if (laptop->has_charge_readback && devm_battery_hook_register(dev, &charge_hook))
+		dev_warn(dev, "Could not register battery controls\n");
+}
+#else
+static void register_charge_battery(struct gigabyte_laptop_wmi *laptop) {}
+#endif
 
 static ssize_t gpu_boost_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1031,17 +1281,9 @@ obtain_custom_fan_speed:
 		}
 	}
 
-	ret = gigabyte_laptop_get_devstate(CHARGING_MODE, &output);
+	ret = probe_charge_controls(gigabyte);
 	if (ret)
 		return ret;
-	else if (output)
-		gigabyte->charge_mode = output >> 2;
-
-	ret = gigabyte_laptop_get_devstate(CHARGING_LIMIT, &output);
-	if (ret)
-		return ret;
-	else if (output)
-		gigabyte->charge_limit = output;
 
 	// Get the fan curve. Used by custom mode.
 	for (u8 i = 0; i < FAN_CURVE_POINTS; i++) {
@@ -1180,11 +1422,6 @@ static int __init gigabyte_laptop_init(void)
 		goto fail_platform_device;
 	}
 
-	result = sysfs_create_group(&gigabyte->pdev->dev.kobj,
-					&gigabyte_laptop_attr_group);
-	if (result)
-		goto fail_sysfs;
-
 	gigabyte_laptop_hwmon_preinit(&gigabyte->pdev->dev);
 
 	gigabyte->hwmon_dev = hwmon_device_register_with_info(&gigabyte->pdev->dev,
@@ -1192,7 +1429,7 @@ static int __init gigabyte_laptop_init(void)
 	if (IS_ERR(gigabyte->hwmon_dev)) {
 		result = PTR_ERR(gigabyte->hwmon_dev);
 		pr_err("hwmon registration failed with %d\n", result);
-		goto fail_sysfs;
+		goto fail_hwmon;
 	}
 
 	result = gigabyte_laptop_probe(&gigabyte->pdev->dev);
@@ -1200,16 +1437,22 @@ static int __init gigabyte_laptop_init(void)
 		pr_err("Probe failed\n");
 		goto fail_probe;
 	}
+
+	result = sysfs_create_group(&gigabyte->pdev->dev.kobj, &gigabyte_laptop_attr_group);
+	if (result)
+		goto fail_probe;
+
+	register_charge_battery(gigabyte);
 	pr_info("AORUS WMI kernel driver started\n");
 	return 0;
 
 fail_probe:
 	hwmon_device_unregister(gigabyte->hwmon_dev);
-	sysfs_remove_group(&gigabyte->pdev->dev.kobj, &gigabyte_laptop_attr_group);
-fail_sysfs:
+fail_hwmon:
 	platform_device_del(gigabyte->pdev);
 fail_platform_device:
 	platform_device_put(gigabyte->pdev);
+	kfree(gigabyte);
 fail_platform_driver:
 	platform_driver_unregister(&platform_driver);
 	return result;
