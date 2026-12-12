@@ -4,7 +4,7 @@
 
 ## Where are the nodes?
 
-All available nodes are found at the following path:
+The platform controls are available under:
 
 ```text
 /sys/devices/platform/aorus_laptop
@@ -76,6 +76,11 @@ Aero/AORUS laptops support a charging limit. Charging mode must be set to custom
 ```text
 echo '80' | sudo tee /sys/devices/platform/aorus_laptop/charge_limit
 ```
+
+On the AERO 16 XE4 with Linux 6.16 or newer, the ACPI battery (e.g. `/sys/class/power_supply/BAT1`) also exposes two controls:
+
+- `charge_control_end_threshold` saves the limit and selects Custom mode. Values from 0 to 59 round up to 60.
+- `charge_types` switches between `Standard` (100%, keeps the saved limit) and `Custom` (uses the saved limit).
 
 ## Fan curve data (added in version 0.1.0)
 
