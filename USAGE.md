@@ -4,7 +4,7 @@
 
 ## Where are the nodes?
 
-The driver’s platform controls are available under:
+The platform controls are available under:
 
 ```text
 /sys/devices/platform/aorus_laptop
@@ -77,21 +77,10 @@ Aero/AORUS laptops support a charging limit. Charging mode must be set to custom
 echo '80' | sudo tee /sys/devices/platform/aorus_laptop/charge_limit
 ```
 
-### Standard battery controls on the AERO 16 XE4
+On the AERO 16 XE4 with Linux 6.16 or newer, the ACPI battery (e.g. `/sys/class/power_supply/BAT1`) also exposes two controls:
 
-On Linux 6.16 or newer, the driver also exposes the controls on the single ACPI battery when the firmware reports a valid mode and limit. The battery name comes from ACPI. For example, on an XE4 with `BAT1`:
-
-```sh
-battery=/sys/class/power_supply/BAT1
-echo 80 | sudo tee "$battery/charge_control_end_threshold"
-cat "$battery/charge_types" "$battery/charge_control_end_threshold"
-```
-
-This shows `Standard [Custom]` and `80`. Writing a percentage selects Custom, including at 100%. Values from 0 to 59 round to 60%. The driver rejects values outside 0–100.
-
-Write `Standard` to `charge_types` to return to Normal mode without writing a new limit. The effective threshold then reads 100. Writing `Custom` selects the stored limit. If a second ACPI battery appears, the driver withdraws the standard controls until the module is reloaded with a single battery.
-
-If a write fails, read both settings again. The firmware may have applied the change. The driver checks both values after an unexpected reply and on battery attachment. If it cannot verify them, subsequent reads and writes retry the check and return an I/O error while the state is unknown.
+- `charge_control_end_threshold` saves the limit and selects Custom mode. Values from 0 to 59 round up to 60.
+- `charge_types` switches between `Standard` (100%, keeps the saved limit) and `Custom` (uses the saved limit).
 
 ## Fan curve data (added in version 0.1.0)
 
